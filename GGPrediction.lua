@@ -1,4 +1,4 @@
-local Version = 1.59
+local Version = 1.60
 local Name = "GGPrediction"
 
 Callback.Add("Load", function()
@@ -206,6 +206,9 @@ Immobile = {
 		[30] = true,
 		[35] = true,
 	},
+	-- grace after a lock starts: hooks land the stun first, the pull lands ~60-110ms later
+	LOCK_GRACE = 150,
+	LockSeen = {},           -- [networkID] = tick
 }
 
 function Immobile:GetDuration(unit)
@@ -245,8 +248,21 @@ function Immobile:CanHit(unit, timeToHit, radius)
 	local moveSpeed = unit.ms or 0
 	local radiusDuration = moveSpeed > 0 and (radius or 0) / moveSpeed or 0
 	local isLocked = lockDuration > 0
-	local canHit = isLocked and timeToHit + 0.02 < lockDuration + radiusDuration
-	return canHit, isLocked, immobileDuration, knockDuration
+	local freshLock = false
+	if immobileDuration > 0 then
+		local id, tick = unit.networkID, GetTickCount()
+		local seen = self.LockSeen[id]
+		if seen == nil then
+			self.LockSeen[id] = tick
+			freshLock = true
+		elseif tick - seen < self.LOCK_GRACE then
+			freshLock = true
+		end
+	else
+		self.LockSeen[unit.networkID] = nil
+	end
+	local canHit = isLocked and not freshLock and timeToHit + 0.02 < lockDuration + radiusDuration
+	return canHit, isLocked, immobileDuration, knockDuration, freshLock
 end
 Math = {}
 
@@ -620,12 +636,14 @@ function Path:GetPath(unit)
 
 	local pathIndex = pathing.pathIndex
 	local pathCount = pathing.pathCount
-	for i = pathIndex, pathCount do
-		local pos = unit:GetPath(i)
-		if pos ~= nil and pos.x ~= nil then
-			local point = Math:Get2D(pos)
-			if not Math:VectorsEqual(result[#result], point, 1) then
-				table_insert(result, point)
+	if pathIndex and pathCount and pathIndex >= 0 and pathCount <= 20 then
+		for i = pathIndex, pathCount do
+			local pos = unit:GetPath(i)
+			if pos ~= nil and pos.x ~= nil then
+				local point = Math:Get2D(pos)
+				if not Math:VectorsEqual(result[#result], point, 1) then
+					table_insert(result, point)
+				end
 			end
 		end
 	end
@@ -654,7 +672,32 @@ end
 UnitData = {
 	Visible = {},
 	Waypoints = {},
+	Positions = {},
+	MOVEMENT_EPSILON = 6,
+	MOVEMENT_TIMEOUT = 100,
 }
+
+function UnitData:OnPosition(unit)
+	local id = unit.networkID
+	local pos = Math:Get2D(unit.pos)
+	local tick = GetTickCount()
+	local movement = self.Positions[id]
+	if movement == nil then
+		self.Positions[id] = { pos = pos, moveTick = tick - self.MOVEMENT_TIMEOUT - 1 }
+		return
+	end
+	if Math:GetDistance(movement.pos, pos) > self.MOVEMENT_EPSILON then
+		movement.pos = pos
+		movement.moveTick = tick
+	end
+end
+
+function UnitData:IsRecentlyMoving(id, sinceTick)
+	local movement = self.Positions[id]
+	return movement ~= nil
+		and GetTickCount() - movement.moveTick <= self.MOVEMENT_TIMEOUT
+		and (sinceTick == nil or movement.moveTick >= sinceTick)
+end
 
 function UnitData:OnVisible(id, visible)
 	if self.Visible[id] == nil then
@@ -705,6 +748,7 @@ function UnitData:OnTick()
 		visible = unit.visible
 		self:OnVisible(id, visible)
 		if visible then
+			self:OnPosition(unit)
 			pathing = unit.pathing
 			if pathing then
 				hasMovePath = pathing.hasMovePath
@@ -722,6 +766,7 @@ function UnitData:OnPrediction(unit)
 	local visible = unit.visible
 	self:OnVisible(id, visible)
 	if visible then
+		self:OnPosition(unit)
 		local hasMovePath = unit.pathing.hasMovePath
 		local isDashing = unit.pathing.isDashing
 		local endPos = Math:Get2D(unit.pathing.endPos)
@@ -897,6 +942,10 @@ function Prediction:GetPrediction(target, source, speed, delay, radius, isHero)
 			end
 			return nil, nil, -1
 		end
+		if not UnitData:IsRecentlyMoving(id) then
+			local pos = Math:Get2D(target.pos)
+			return pos, pos, delay2 + Math:GetDistance(pos, source) / speed
+		end
 	end
 	if wp.moving and #wp.path <= 1 then
 		return nil, nil, -1
@@ -984,6 +1033,9 @@ function Prediction:SpellPrediction(args)
 			return false
 		end
 		if wp.moving then
+			if not UnitData:IsRecentlyMoving(self.Target.networkID, wp.tick) then
+				return false
+			end
 			if tick < wp.tick + 150 then
 				return true
 			end
@@ -1056,9 +1108,9 @@ function Prediction:SpellPrediction(args)
 		end]]
 		self.HitChance = HITCHANCE_NORMAL
 		if self.TargetIsHero then
-			local canHitLocked, isLocked, duration, knockduration =
+			local canHitLocked, isLocked, duration, knockduration, freshLock =
 				Immobile:CanHit(self.Target, self.TimeToHit, self.RealRadius)
-			if knockduration ~= 0 then
+			if knockduration ~= 0 or freshLock then
 				self.HitChance = 0
 				return false
 			end
