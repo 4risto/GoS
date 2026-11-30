@@ -1,4 +1,4 @@
-local __version__ = 3.076
+local __version__ = 3.077
 local __name__ = "GGOrbwalker"
 
 if _G.GGUpdate then
@@ -141,7 +141,18 @@ local math_max = assert(math.max)
 local math_atan = assert(math.atan)
 local math_random = assert(math.random)
 
-local table_sort = assert(table.sort)
+-- Insertion sort: never errors on inconsistent comparators (live props / NaN)
+local function table_sort(list, comp)
+	for i = 2, #list do
+		local v = list[i]
+		local j = i - 1
+		while j > 0 and comp(v, list[j]) do
+			list[j + 1] = list[j]
+			j = j - 1
+		end
+		list[j + 1] = v
+	end
+end
 local table_remove = assert(table.remove)
 local table_insert = assert(table.insert)
 
@@ -194,6 +205,40 @@ local function GetDistance(p1, p2)
 	local dx = p1.x - p2.x
 	local dy = (p1.z or p1.y) - (p2.z or p2.y)
 	return math.sqrt(dx * dx + dy * dy)
+end
+
+local function GetMousePos(reference)
+	local cursor = Game.cursorPos()
+	if not cursor then return nil end
+
+	local world = mousePos
+	local screen = world and Vector(world):To2D()
+	if screen and screen.onScreen then
+		local dx, dy = cursor.x - screen.x, cursor.y - screen.y
+		if dx * dx + dy * dy <= 25 then return world end
+	end
+
+	-- Adjust X and Z to match the cursor on the reference's horizontal plane.
+	local pos, height, step = reference, reference.y, 100
+	for attempt = 0, 5 do
+		local screen = pos:To2D()
+		if not screen then return nil end
+		local dx, dy = cursor.x - screen.x, cursor.y - screen.y
+		if screen.onScreen and dx * dx + dy * dy <= 25 then return pos end
+		if attempt == 5 then return nil end
+
+		local alongX = Vector(pos.x + step, height, pos.z):To2D()
+		local alongZ = Vector(pos.x, height, pos.z + step):To2D()
+		if not alongX or not alongZ then return nil end
+		local xx, xy = alongX.x - screen.x, alongX.y - screen.y
+		local zx, zy = alongZ.x - screen.x, alongZ.y - screen.y
+		local det = xx * zy - xy * zx
+		if math.abs(det) < 0.000001 then return nil end
+		local x = pos.x + step * (dx * zy - dy * zx) / det
+		local z = pos.z + step * (xx * dy - xy * dx) / det
+		if not (math.abs(x) < math_huge and math.abs(z) < math_huge) then return nil end
+		pos = Vector(x, height, z)
+	end
 end
 
 local function ClearArray(t)
@@ -656,7 +701,7 @@ FlashHelper = {
 			return
 		end
 		local flashData = self.FlashSpell == SUMMONER_1 and sd1 or sd2
-		if flashData.currentCd > 0 or flashData.name == "SummonerCherryFlash_CD" then
+		if flashData.name == "SummonerCherryFlash_CD" then
 			return false
 		end
 		if GameCanUseSpell(self.FlashSpell) ~= 0 then
@@ -671,7 +716,10 @@ FlashHelper = {
 
 _G.Control.Flash = function()
 	if Cursor.Step == 0 then
-		Cursor:Add(FlashHelper.Menu.Flashlol:Key(), myHero.pos:Extended(Vector(mousePos), 600))
+		local pos = GetMousePos(myHero.pos)
+		if pos then
+			Cursor:Add(FlashHelper.Menu.Flashlol:Key(), myHero.pos:Extended(Vector(pos), 600))
+		end
 		return
 	end
 	FlashHelper.Flash = FlashHelper.Menu.Flashlol:Key()
@@ -725,6 +773,7 @@ Cached = {
 	TempCachedWards = {},
 	TempCachedTurrets = {},
 	TempCachedPlants = {},
+	TempCachedPlantHandles = {},
 	TempBuildingPlants = {},
 	TempBuildingPlantHandles = {},
 	PlantScanActive = false,
@@ -1082,6 +1131,7 @@ Cached = {
 			self.PlantScanCount = 0
 			self.TempCacheBuffer.p = 0
 			ClearArray(self.TempCachedPlants)
+			ClearMap(self.TempCachedPlantHandles)
 			ClearArray(self.TempBuildingPlants)
 			ClearMap(self.TempBuildingPlantHandles)
 		end
@@ -1090,6 +1140,7 @@ Cached = {
 			self:RefreshEnabledOtherMinions(attackPlants, attackBarrel)
 			if next(self.EnabledOtherMinions) == nil then
 				ClearArray(self.TempCachedPlants)
+				ClearMap(self.TempCachedPlantHandles)
 				self.TempCacheBuffer.p = timer + self.TempCacheTimeout.p
 			else
 				local count = GameObjectCount()
@@ -1110,6 +1161,7 @@ Cached = {
 			local startIndex = self.PlantScanIndex
 			local scanBudget = math_max(1, math_ceil(count / self.PlantScanSlices))
 			local endIndex = math_min(count, startIndex + scanBudget - 1)
+			local cachedHandles = self.TempCachedPlantHandles
 			local buildingPlants = self.TempBuildingPlants
 			local buildingHandles = self.TempBuildingPlantHandles
 
@@ -1128,12 +1180,16 @@ Cached = {
 						and not o.isImmortal
 						and (charName ~= "apheliosturret" or o.isTargetableToTeam)
 					then
-						local id = o.networkID or o.handle
-						if id == nil or not buildingHandles[id] then
-							if id ~= nil then
-								buildingHandles[id] = true
-							end
+						local id = o.networkID or o.handle or o
+						if not buildingHandles[id] then
+							buildingHandles[id] = true
 							table_insert(buildingPlants, o)
+							if not cachedHandles[id] then
+								cachedHandles[id] = true
+								table_insert(self.TempCachedPlants, o)
+								endIndex = i
+								break
+							end
 						end
 					end
 				end
@@ -1144,6 +1200,7 @@ Cached = {
 				self.PlantScanIndex = 1
 				self.PlantScanCount = 0
 				self.TempCachedPlants, self.TempBuildingPlants = self.TempBuildingPlants, self.TempCachedPlants
+				self.TempCachedPlantHandles, self.TempBuildingPlantHandles = self.TempBuildingPlantHandles, self.TempCachedPlantHandles
 				self.TempCacheBuffer.p = timer + self.TempCacheTimeout.p
 			else
 				self.PlantScanIndex = endIndex + 1
@@ -1593,19 +1650,37 @@ Damage = {
 	},
 
 	HeroStaticDamage = {
+		["Ambessa"] = function(args)
+			if Buff:HasBuff(args.From, "AmbessaPassiveAttackEmpower") then
+				local level = args.From.levelData.lvl
+				args.RawPhysical = args.RawPhysical + 5 + (20 / 17) * (level - 1) + 0.2 * args.From.bonusDamage
+			end
+		end,
+		["Jade_Fizz"] = function(args)
+			local level = args.From:GetSpellData(_W).level
+			if level > 0 and Buff:HasBuff(args.From, "Jade_FizzWActive") then
+				args.RawMagical = args.RawMagical + 5 + 5 * level + 0.2 * args.From.ap
+			end
+		end,
+		["Jade_Kennen"] = function(args)
+			local level = args.From:GetSpellData(_W).level
+			if level > 0 and Buff:HasBuff(args.From, "Jade_KennenWPassiveActive") then
+				args.RawMagical = args.RawMagical + 10 + 15 * level + args.From.bonusDamage
+			end
+		end,
 		["Zaahen"] = function(args)
 			local level = args.From:GetSpellData(_Q).level
 			if Buff:HasBuff(args.From, "ZaahenQ") then
 				args.RawPhysical = args.RawPhysical +  15 * level + (0.15 + 0.05 * level) * args.From.bonusDamage
 			end
 			if Buff:HasBuff(args.From, "ZaahenQ2") then
-				args.RawPhysical = args.RawPhysical +  25 * level + (0.15 + 0.05 * level) * args.From.bonusDamage
+				args.RawPhysical = args.RawPhysical +  30 * level + (0.15 + 0.05 * level) * args.From.bonusDamage
 			end
 		end,
 		["Yunara"] = function(args)
 			local level = args.From:GetSpellData(_Q).level
 			if level > 0 then
-				local qDamage = 5 * level + 0.2 * args.From.ap
+				local qDamage = 5 * level - 2 + 0.2 * args.From.ap
 				args.RawMagical = args.RawMagical + qDamage
 				if Buff:HasBuff(args.From, "yunaraq") then
 					args.RawMagical = args.RawMagical + qDamage
@@ -1626,9 +1701,9 @@ Damage = {
 		end,
 		["Jayce"] = function(args)
 			local level = args.From.levelData.lvl
-			local t = level < 6 and 25 or (level < 11 and 65 or level < 16 and 105 or 145)
+			local t = level < 6 and 25 or (level < 11 and 60 or level < 16 and 95 or 130)
 			if Buff:HasBuff(args.From, "jaycepassivemeleeattack") then
-				args.RawMagical = args.RawMagical + t + 0.25 * args.From.bonusDamage
+				args.RawMagical = args.RawMagical + t + 0.3 * args.From.bonusDamage
 			end
 		end,
 		["Neeko"] = function(args)
@@ -1649,37 +1724,38 @@ Damage = {
 			if Buff:HasBuff(args.From, "caitlynpassivedriver") then
 				local modCrit = 1.0 + (Item:HasItem(args.From, 3031) and 0.3 or 0)
 				local level = args.From.levelData.lvl
-				local t = level < 7 and 0.6 or (level < 13 and 0.8 or 1.0)
+				local t = level < 7 and 0.6 or (level < 13 and 0.7 or 0.8)
 				if args.TargetIsMinion then
 					t = 1.1
 					args.RawPhysical = args.RawPhysical
-						+ (t + (modCrit * args.From.critChance)) * args.From.totalDamage
+						+ (t + (0.8 * modCrit * args.From.critChance)) * args.From.totalDamage
 				else
 					args.RawPhysical = args.RawPhysical
-						+ (t + (modCrit * args.From.critChance)) * args.From.totalDamage
+						+ (t + (0.8 * modCrit * args.From.critChance)) * args.From.totalDamage
 				end
 			end
 		end,
 		["Corki"] = function(args)
-			args.CalculatedTrue = args.CalculatedTrue + 0.15 * args.From.totalDamage
+			args.CalculatedTrue = args.CalculatedTrue + 0.20 * args.From.totalDamage
+				* (args.From.critChance >= 1 and Damage:GetCriticalStrikePercent(args.From) or 1)
 		end,
 		["Diana"] = function(args)
 			if Buff:GetBuffCount(args.From, "dianapassivemarker") == 2 then
 				local level = args.From.levelData.lvl
 				args.RawMagical = args.RawMagical
-					+ math_max(15 + 5 * level, -10 + 10 * level, -60 + 15 * level, -125 + 20 * level, -200 + 25 * level)
-					+ 0.8 * args.From.ap
+					+ ({ 20, 25, 30, 35, 40, 45, 55, 65, 75, 85, 95, 110, 125, 140, 155, 170, 195, 220 })[math_max(math_min(level, 18), 1)]
+					+ 0.5 * args.From.ap
 			end
 		end,
 		["Draven"] = function(args)
 			if Buff:HasBuff(args.From, "DravenSpinningAttack") then
 				local level = args.From:GetSpellData(_Q).level
-				args.RawPhysical = args.RawPhysical + 25 + 5 * level + (0.55 + 0.1 * level) * args.From.bonusDamage
+				args.RawPhysical = args.RawPhysical + 35 + 5 * level + (0.65 + 0.1 * level) * args.From.bonusDamage
 			end
 		end,
 		["Fizz"] = function(args)
 			if Buff:HasBuff(args.From, "fizzw") then
-				args.RawMagical = args.RawMagical+ (30 + 20 * args.From:GetSpellData(_W).level) +0.5 * args.From.ap
+				args.RawMagical = args.RawMagical+ (25 + 25 * args.From:GetSpellData(_W).level) + 0.45 * args.From.ap
 			end
 		end,
 		["Hwei"] = function(args)
@@ -1708,40 +1784,37 @@ Damage = {
 		end,
 		["Jinx"] = function(args)
 			if Buff:HasBuff(args.From, "JinxQ") then
-				args.RawPhysical = args.RawPhysical + args.From.totalDamage * 0.1
+				args.RawTotal = args.RawTotal * 1.1
 			end
 		end,
 		["Kayle"] = function(args)
 			local level = args.From:GetSpellData(_E).level
 			if level > 0 then
-				if Buff:HasBuff(args.From, "JudicatorRighteousFury") then
-					args.RawMagical = args.RawMagical + 10 + 10 * level + 0.3 * args.From.ap
-				else
-					args.RawMagical = args.RawMagical + 5 + 5 * level + 0.15 * args.From.ap
-				end
+				args.RawMagical = args.RawMagical + 10 + 5 * level + 0.2 * args.From.ap + 0.1 * args.From.bonusDamage
 			end
 		end,
 		["Nasus"] = function(args)
 			if Buff:HasBuff(args.From, "NasusQ") then
 				args.RawPhysical = args.RawPhysical
 					+ math_max(Buff:GetBuffStacks(args.From, "NasusQStacks"), 0)
-					+ 20
+					+ 10
 					+ 20 * args.From:GetSpellData(_Q).level
 			end
 		end,
 		["Thresh"] = function(args)
 			local level = args.From:GetSpellData(_E).level
 			if level > 0 then
-				local damage = math_max(Buff:GetBuffCount(args.From, "threshpassivesouls"), 0)
-					+ (0.5 + 0.3 * level) * args.From.totalDamage
-				if Buff:HasBuff(args.From, "threshqpassive4") then
-					damage = damage * 1
-				elseif Buff:HasBuff(args.From, "threshqpassive3") then
-					damage = damage * 0.5
-				elseif Buff:HasBuff(args.From, "threshqpassive2") then
-					damage = damage * 1 / 3
+				local souls = math_max(Buff:GetBuffStacks(args.From, "threshpassivesoulsgain"), 0)
+				local damage = 1.7 * souls
+				local adRatio = (0.6 + 0.3 * level) * args.From.totalDamage
+				if Buff:HasBuff(args.From, "threshepassive4") then
+					damage = damage + adRatio
+				elseif Buff:HasBuff(args.From, "threshepassive3") then
+					damage = damage + adRatio * 0.75
+				elseif Buff:HasBuff(args.From, "threshepassive2") then
+					damage = damage + adRatio * 0.5
 				else
-					damage = damage * 0.25
+					damage = damage
 				end
 				args.RawMagical = args.RawMagical + damage
 			end
@@ -1752,19 +1825,25 @@ Damage = {
 			end
 			if Buff:HasBuff(args.From, "BlueCardPreAttack") then
 				args.DamageType = DAMAGE_TYPE_MAGICAL
-				args.RawMagical = args.RawMagical + (20 + 20 * args.From:GetSpellData(_W).level + 1.0 * args.From.ap) * (1 + 0.575 * args.From.critChance)
+				args.RawMagical = args.RawMagical + (args.RawTotal + 20 + 20 * args.From:GetSpellData(_W).level + 1.0 * args.From.ap) * (1 + 0.575 * args.From.critChance)
+				args.RawTotal = 0
 			elseif Buff:HasBuff(args.From, "RedCardPreAttack") then
 				args.DamageType = DAMAGE_TYPE_MAGICAL
-				args.RawMagical = args.RawMagical + (15 + 15 * args.From:GetSpellData(_W).level + 0.7 * args.From.ap) * (1 + 0.35 * args.From.critChance)
+				args.RawMagical = args.RawMagical + (args.RawTotal + 15 + 15 * args.From:GetSpellData(_W).level + 0.7 * args.From.ap) * (1 + 0.35 * args.From.critChance)
+				args.RawTotal = 0
 			elseif Buff:HasBuff(args.From, "GoldCardPreAttack") then
 				args.DamageType = DAMAGE_TYPE_MAGICAL
-				args.RawMagical = args.RawMagical + (7.5 + 7.5 * args.From:GetSpellData(_W).level + 0.5 * args.From.ap) * (1 + 0.25 * args.From.critChance)
+				args.RawMagical = args.RawMagical + (args.RawTotal + 7.5 + 7.5 * args.From:GetSpellData(_W).level + 0.5 * args.From.ap) * (1 + 0.25 * args.From.critChance)
+				args.RawTotal = 0
 			end
 		end,
 		["Varus"] = function(args)
 			local level = args.From:GetSpellData(_W).level
 			if level > 0 then
-				args.RawMagical = args.RawMagical + (9 * level - 5) + 0.25 * args.From.ap + 0.15 * args.From.bonusDamage
+				args.RawMagical = args.RawMagical
+				+ ({ 4, 10, 16, 22, 28 })[level]
+				+ 0.30 * args.From.ap
+				+ 0.20 * args.From.bonusDamage
 			end
 		end,
 		["Viktor"] = function(args)
@@ -1784,6 +1863,36 @@ Damage = {
 				local level = args.From:GetSpellData(_Q).level
 				local ratio = 0.25 + 0.05 * level
 				args.RawPhysical = args.RawPhysical + ratio * args.From.totalDamage
+			end
+		end,
+		["Jade_Akali"] = function(args)
+			args.RawMagical = args.RawMagical + 8 + 0.1666 * math_max(args.From.ap - 20, 0)
+		end,
+		["Jade_Teemo"] = function(args)
+			local level = args.From:GetSpellData(_E).level
+			if level > 0 then
+				args.RawMagical = args.RawMagical + 10 * level + 0.3 * args.From.ap
+			end
+		end,
+		["Jade_Aatrox"] = function(args)
+			local level = args.From:GetSpellData(_W).level
+			if level > 0 and Buff:HasBuff(args.From, "Jade_AatroxWONHPowerBuff") then
+				args.RawPhysical = args.RawPhysical + 25 + 35 * level + args.From.bonusDamage
+			end
+		end,
+		["Jade_Caitlyn"] = function(args)
+			if Buff:HasBuff(args.From, "Jade_CaitlynHeadshot") then
+				local ratio = args.TargetIsMinion and 1.5 or 0.5
+				if args.From.critChance >= 1 then
+					ratio = Damage:GetCriticalStrikePercent(args.From) * (args.TargetIsMinion and 0.75 or 0.25)
+				end
+				args.RawPhysical = args.RawPhysical + ratio * args.From.totalDamage
+			end
+		end,
+		["Jade_Irelia"] = function(args)
+			local level = args.From:GetSpellData(_W).level
+			if level > 0 and Buff:HasBuff(args.From, "Jade_IreliaW_Buff") then
+				args.CalculatedTrue = args.CalculatedTrue + 15 * level
 			end
 		end,
 	},
@@ -1845,14 +1954,13 @@ Damage = {
 		end,
 		[3508] = function(args) -- Essence Reaver
 			if Buff:HasBuff(args.From, "3508buff") then
-				local critMultiplier = 0.5 * args.From.critChance
-				local damage = 1.25 * args.From.baseDamage * (1 + critMultiplier)
+				local damage = 1.25 * args.From.baseDamage + 50 * args.From.critChance
 				args.RawPhysical = args.RawPhysical + damage
 			end
 		end,
 		[3100] = function(args) -- Lich Bane
 			if Buff:HasBuff(args.From, "lichbane") then
-				args.RawMagical = args.RawMagical + 0.75 * args.From.baseDamage + 0.4 * args.From.ap
+				args.RawMagical = args.RawMagical + 0.75 * args.From.baseDamage + 0.45 * args.From.ap
 			end
 		end,
 		[2510] = function(args) -- Dusk and Dawn
@@ -1863,10 +1971,24 @@ Damage = {
 	},
 
 	HeroPassiveDamage = {
+		["Jade_KogMaw"] = function(args)
+			local level = args.From:GetSpellData(_W).level
+			if level > 0 and Buff:HasBuff(args.From, "Jade_KogMawW") then
+				local damage = ((1 + level) + args.From.ap / 100) / 100 * args.Target.maxHealth
+				if args.Target.team == 300 then
+					damage = math_min(damage, 100)
+				end
+				args.RawMagical = args.RawMagical + damage
+			end
+		end,
 		["KogMaw"] = function(args)
 			local level = args.From:GetSpellData(_W).level
 			if Buff:HasBuff(args.From, "kogmawbioarcanebarrage") then
-				args.RawMagical = args.RawMagical + ((2.25 + 0.75 * level) + args.From.ap/100)/100 * args.Target.maxHealth
+				local damage = ((2.25 + 0.75 * level) + (args.From.ap / 100) * 1.5) / 100 * args.Target.maxHealth
+				if args.TargetIsMinion then
+					damage = math_min(damage, 100)
+				end
+				args.RawMagical = args.RawMagical + damage
 			end
 		end,
 		["Zeri"] = function(args)
@@ -1901,7 +2023,7 @@ Damage = {
 		end,
 		["Lux"] = function(args)
 			if Buff:HasBuff(args.Target, "LuxIlluminatingFraulein") then
-				args.RawMagical = 20 + args.From.levelData.lvl * 10 + args.From.ap * 0.25
+				args.RawMagical = args.RawMagical + 20 + args.From.levelData.lvl * 10 + args.From.ap * 0.35
 			end
 		end,
 		["Locke"] = function(args)
@@ -1913,7 +2035,7 @@ Damage = {
 			args.RawMagical = args.RawMagical + (5 + (35 / 17) * (level - 1) + 0.1 * args.From.ap) * (1 + percent)
 			local Qlevel = args.From:GetSpellData(_Q).level
 			if Qlevel > 0 then
-				local stacks = math_max(Buff:GetBuffCount(args.Target, "LockeQ"), 0)
+				local stacks = math_min(math_max(Buff:GetBuffCount(args.Target, "LockeQ"), 0), 3)
 				if stacks > 0 then
 					local bonus = 1
 					if stacks == 2 then
@@ -1922,36 +2044,43 @@ Damage = {
 						bonus = 1.4
 					end
 					args.RawMagical = args.RawMagical
-						+ stacks * (8 + 10 * Qlevel + (0.225 + 0.025 * Qlevel) * args.From.ap) * bonus
+						+ stacks * (8 + 7 * Qlevel + (0.225 + 0.025 * Qlevel) * args.From.ap) * bonus
 				end
 			end
 		end,
 		["Orianna"] = function(args)
-			local level = math_ceil(args.From.levelData.lvl / 3)
-			args.RawMagical = args.RawMagical + 2 + 8 * level + 0.15 * args.From.ap
-			if args.Target.handle == args.From.attackData.target then
-				args.RawMagical = args.RawMagical
-					+ math_max(Buff:GetBuffCount(args.From, "orianapowerdaggerdisplay"), 0)
-						* (0.4 + 1.6 * level + 0.03 * args.From.ap)
+			local level = args.From.levelData.lvl
+			local total = 10 + (40 / 17) * (level - 1) + 0.15 * args.From.ap
+			args.RawMagical = args.RawMagical + total
+			local pstack = math_min(math_max(Buff:GetBuffCount(args.Target, "oriannapstack"), 0), 2)
+			if pstack > 0 then
+				args.RawMagical = args.RawMagical + pstack * 0.15 * total
 			end
 		end,
 		["Quinn"] = function(args)
 			if Buff:HasBuff(args.Target, "QuinnW") then
 				local level = args.From.levelData.lvl
-				args.RawPhysical = args.RawPhysical + 10 + level * 5 + (0.14 + 0.02 * level) * args.From.totalDamage
+				args.RawPhysical = args.RawPhysical + 15 + (105 / 17) * (level - 1) + 0.4 * args.From.bonusDamage
 			end
 		end,
 		["Teemo"] = function(args)
 			local Edata = args.From:GetSpellData(_E)
 			if Edata.level > 0 then
-				args.RawMagical = Edata.level * 10 + 0.30 * args.From.ap
+				local damage = (Edata.level * 14 - 5) + 0.30 * args.From.ap + 0.05 * args.From.bonusDamage
+				if args.Target.team == 300 then
+					damage = damage * 1.6
+				end
+				args.RawMagical = args.RawMagical + damage
 			end
 		end,
 		["Vayne"] = function(args)
 			if Buff:GetBuffCount(args.Target, "VayneSilveredDebuff") == 2 then
 				local level = args.From:GetSpellData(_W).level
-				args.CalculatedTrue = args.CalculatedTrue
-					+ math_max((0.025 + 0.015 * level) * args.Target.maxHealth, 25 + 15 * level)
+				local damage = math_max((0.025 + 0.015 * level) * args.Target.maxHealth, 25 + 15 * level)
+				if args.Target.team == 300 then
+					damage = 125 + 15 * level
+				end
+				args.CalculatedTrue = args.CalculatedTrue + damage
 			end
 		end,
 		["Jade_Vayne"] = function(args)
@@ -1966,10 +2095,35 @@ Damage = {
 		end,
 		["Zed"] = function(args)
 			if
-				100 * args.Target.health / args.Target.maxHealth <= 50 and not Buff:HasBuff(args.From, "zedpassivecd")
+				100 * args.Target.health / args.Target.maxHealth < 50 and not Buff:HasBuff(args.Target, "zedpassivecd")
 			then
-				args.RawMagical = args.RawMagical
-					+ args.Target.maxHealth * (4 + 2 * math_ceil(args.From.levelData.lvl / 6)) * 0.01
+				local level = args.From.levelData.lvl
+				local percent = level >= 17 and 0.10 or level >= 7 and 0.075 or 0.05
+				if Buff:HasBuff(args.From, "ZedSpiritShadowQuestReward") then
+					percent = percent + 0.02 -- Shen quest reward
+				end
+				local damage = args.Target.maxHealth * percent
+				if args.Target.team == 300 then
+					damage = math_min(damage * 0.75, 175)
+				end
+				args.RawMagical = args.RawMagical + damage
+			end
+		end,
+		["Kayle"] = function(args)
+			local level = args.From:GetSpellData(_E).level
+			if level > 0 and Buff:HasBuff(args.From, "KayleE") then
+				local damage = (0.075 + 0.005 * level + 0.00015 * args.From.ap) * (args.Target.maxHealth - args.Target.health)
+				if args.Target.team == 300 then
+					damage = math_min(damage, 400)
+				end
+				args.RawMagical = args.RawMagical + damage
+			end
+		end,
+		["Jade_Quinn"] = function(args)
+			if Buff:HasBuff(args.Target, "Jade_QuinnW") then
+				local level = args.From.levelData.lvl
+				args.RawPhysical = args.RawPhysical + 25 + 10 * math_min(level - 1, 13)
+					+ 15 * math_max(level - 14, 0) + 0.5 * args.From.bonusDamage
 			end
 		end,
 	},
@@ -2173,7 +2327,11 @@ Damage = {
 			percentMod = percentMod * self:GetCriticalStrikePercent(args.From)
 		end
 		args.RawTotal = args.RawTotal * percentMod
-		args.RawPhysical = args.RawPhysical + args.RawTotal
+		if args.DamageType == DAMAGE_TYPE_MAGICAL then
+			args.RawMagical = args.RawMagical + args.RawTotal
+		else
+			args.RawPhysical = args.RawPhysical + args.RawTotal
+		end
 		if args.RawPhysical > 0 then
 			args.CalculatedPhysical = args.CalculatedPhysical
 				+ self:CalculateDamage(
@@ -2268,8 +2426,14 @@ Data = {
 	HeroName = myHero.charName,
 
 	ChannelingBuffs = {
+		["Jade_Caitlyn"] = function()
+			return Buff:HasBuff(myHero, "Jade_CaitlynR")
+		end,
+		["Jade_Quinn"] = function()
+			return Buff:HasBuff(myHero, "Jade_QuinnRChannel")
+		end,
 		["Caitlyn"] = function()
-			return Buff:HasBuff(myHero, "CaitlynAceintheHole")
+			return Buff:HasBuff(myHero, "CaitlynR")
 		end,
 		["FiddleSticks"] = function()
 			return Buff:HasBuff(myHero, "Drain") or Buff:HasBuff(myHero, "Crowstorm")
@@ -2289,11 +2453,14 @@ Data = {
 		["Katarina"] = function()
 			return Buff:HasBuff(myHero, "katarinarsound")
 		end,
+		["Jade_Lucian"] = function()
+			return Buff:HasBuff(myHero, "Jade_LucianR")
+		end,
 		["Lucian"] = function()
 			return Buff:HasBuff(myHero, "LucianR")
 		end,
 		["Malzahar"] = function()
-			return Buff:HasBuff(myHero, "alzaharnethergraspsound")
+			return Buff:HasBuff(myHero, "MalzaharRSound")
 		end,
 		["MissFortune"] = function()
 			return Buff:HasBuff(myHero, "missfortunebulletsound")
@@ -2302,13 +2469,13 @@ Data = {
 			return Buff:HasBuff(myHero, "AbsoluteZero")
 		end,
 		["Pantheon"] = function()
-			return Buff:HasBuff(myHero, "pantheonesound") or Buff:HasBuff(myHero, "PantheonRJump")
+			return Buff:HasBuff(myHero, "PantheonE") or Buff:HasBuff(myHero, "PantheonRJump")
 		end,
 		["Shen"] = function()
-			return Buff:HasBuff(myHero, "shenstandunitedlock")
+			return Buff:HasBuff(myHero, "ShenRChannelBuffBar")
 		end,
 		["TwistedFate"] = function()
-			return Buff:HasBuff(myHero, "Destiny")
+			return Buff:HasBuff(myHero, "Gate")
 		end,
 		["Urgot"] = function()
 			return Buff:HasBuff(myHero, "UrgotSwap2")
@@ -2326,7 +2493,7 @@ Data = {
 			return Buff:HasBuff(myHero, "VladimirE")
 		end,
 		["Warwick"] = function()
-			return Buff:HasBuff(myHero, "infiniteduresssound")
+			return Buff:HasBuff(myHero, "WarwickRSound")
 		end,
 		["Xerath"] = function()
 			return Buff:HasBuff(myHero, "XerathArcanopulseChargeUp") or Buff:HasBuff(myHero, "XerathLocusOfPower2")
@@ -2375,6 +2542,9 @@ Data = {
 		["Lucian"] = function()
 			return Buff:HasBuff(myHero, "LucianR")
 		end,
+		["Pantheon"] = function()
+			return Buff:HasBuff(myHero, "PantheonE")
+		end,
 		["Varus"] = function()
 			return Buff:HasBuff(myHero, "VarusQ")
 		end,
@@ -2390,6 +2560,9 @@ Data = {
 	},
 
 	DisableAttackBuffs = {
+		["Xayah"] = function()
+			return Buff:HasBuff(myHero, "XayahR")
+		end,
 		["Renata"] = function()
 			return Buff:HasBuff(myHero, "renataqselfroot") or Buff:HasBuff(myHero, "RenataQRecast")
 		end,
@@ -2506,7 +2679,7 @@ Data = {
 		end,
 	},
 
-	--26.18
+	--26.23
 	-- priority, melee, base attack speed, optional attack speed ratio
 	HEROES = {
 		Aatrox = { 3, true, 0.651 },
@@ -2683,6 +2856,7 @@ Data = {
 		Zoe = { 4, false, 0.658, 0.625 },
 		Zyra = { 2, false, 0.681, 0.625 },
 		-- Classic
+		Jade_Aatrox = { 3, true, 0.651 },
 		Jade_Ahri = { 4, false, 0.668 },
 		Jade_Akali = { 4, true, 0.694 },
 		Jade_Alistar = { 1, true, 0.625 },
@@ -2692,21 +2866,28 @@ Data = {
 		Jade_Ashe = { 5, false, 0.658 },
 		Jade_Blitzcrank = { 1, true, 0.625 },
 		Jade_Brand = { 4, false, 0.625 },
+		Jade_Caitlyn = { 5, false, 0.625 },
 		Jade_Chogath = { 1, true, 0.625 },
 		Jade_Corki = { 5, false, 0.658 },
-		Jade_DrMundo = { 1, true, 0.625 },
+		Jade_DrMundo = { 1, true, 0.658, 0.625 },
+		Jade_Elise = { 3, false, 0.625 },
 		Jade_Evelynn = { 4, true, 0.625 },
 		Jade_Ezreal = { 5, false, 0.658 },
 		Jade_Fiddlesticks = { 3, false, 0.625 },
 		Jade_Fiora = { 3, true, 0.672 },
+		Jade_Fizz = { 4, true, 0.658 },
 		Jade_Galio = { 1, true, 0.638 },
 		Jade_Gangplank = { 4, true, 0.651 },
 		Jade_Garen = { 1, true, 0.625 },
 		Jade_Gragas = { 2, true, 0.651 },
+		Jade_Graves = { 4, false, 0.625 },
+		Jade_Hecarim = { 2, true, 0.67 },
 		Jade_Heimerdinger = { 3, false, 0.625 },
+		Jade_Irelia = { 3, true, 0.665 },
 		Jade_Janna = { 2, false, 0.625 },
 		Jade_JarvanIV = { 3, true, 0.658 },
 		Jade_Jax = { 3, true, 0.638 },
+		Jade_Karma = { 4, false, 0.625 },
 		Jade_Karthus = { 4, false, 0.625 },
 		Jade_Kassadin = { 4, true, 0.64 },
 		Jade_Katarina = { 4, true, 0.658 },
@@ -2715,19 +2896,24 @@ Data = {
 		Jade_KogMaw = { 5, false, 0.665 },
 		Jade_LeeSin = { 3, true, 0.651 },
 		Jade_Leona = { 1, true, 0.625 },
+		Jade_Lucian = { 5, false, 0.638 },
 		Jade_Lulu = { 3, false, 0.625 },
-		Jade_Lux = { 4, false, 0.625 },
+		Jade_Lux = { 4, false, 0.625, 0.658 },
 		Jade_Malphite = { 1, true, 0.638 },
-		Jade_Malzahar = { 3, false, 0.625 },
+		Jade_Malzahar = { 3, false, 0.625, 0.658 },
 		Jade_MasterYi = { 5, true, 0.679 },
 		Jade_MissFortune = { 5, false, 0.656 },
+		Jade_Mordekaiser = { 4, true, 0.694 },
 		Jade_Morgana = { 3, false, 0.579 },
+		Jade_Nami = { 3, false, 0.644 },
 		Jade_Nasus = { 2, true, 0.638 },
+		Jade_Nautilus = { 1, true, 0.613 },
 		Jade_Nidalee = { 4, false, 0.67 },
 		Jade_Nunu = { 2, true, 0.625 },
 		Jade_Olaf = { 2, true, 0.694 },
 		Jade_Pantheon = { 3, true, 0.679 },
 		Jade_Poppy = { 2, true, 0.638 },
+		Jade_Quinn = { 5, false, 0.668 },
 		Jade_Rammus = { 1, true, 0.625 },
 		Jade_Ryze = { 4, false, 0.625 },
 		Jade_Shaco = { 4, true, 0.694 },
@@ -2739,21 +2925,34 @@ Data = {
 		Jade_Skarner = { 2, true, 0.625 },
 		Jade_Sona = { 3, false, 0.644 },
 		Jade_Soraka = { 3, false, 0.625 },
+		Jade_Swain = { 3, false, 0.625 },
+		Jade_Talon = { 4, true, 0.668 },
 		Jade_Taric = { 1, true, 0.625 },
 		Jade_Teemo = { 4, false, 0.69 },
 		Jade_Tristana = { 5, false, 0.656 },
 		Jade_Tryndamere = { 4, true, 0.67 },
 		Jade_TwistedFate = { 4, false, 0.651 },
-		Jade_Twitch = { 5, false, 0.679 },
+		Jade_Twitch = { 5, false, 0.658 },
+		Jade_Udyr = { 2, true, 0.658 },
+		Jade_Urgot = { 2, false, 0.644 },
 		Jade_Vayne = { 5, false, 0.658 },
 		Jade_Veigar = { 4, false, 0.625 },
-		Jade_Warwick = { 2, true, 0.644 },
+		Jade_Volibear = { 2, true, 0.658 },
+		Jade_Warwick = { 2, true, 0.625 },
 		Jade_Wukong = { 3, true, 0.658 },
+		Jade_Xerath = { 4, false, 0.625 },
 		Jade_XinZhao = { 3, true, 0.672 },
+		Jade_Yorick = { 2, true, 0.625 },
 		Jade_Zilean = { 3, false, 0.625 },
 	},
 
 	HeroSpecialMelees = {
+		["Jade_Elise"] = function()
+			return myHero.range < 200
+		end,
+		["Jade_Quinn"] = function()
+			return myHero.range < 200
+		end,
 		["Elise"] = function()
 			return myHero.range < 200
 		end,
@@ -2783,9 +2982,13 @@ Data = {
 		["YunaraQCrit2"] = true,
 		["ViktorQBuff"] = true,
 		["CaitlynPassiveMissile"] = true,
+		["Jade_CaitlynHeadshotMissile"] = true,
 		["GarenQAttack"] = true,
 		["KennenMegaProc"] = true,
+		["Jade_KennenWPassiveProc"] = true,
+		["Jade_KennenMegaProc"] = true,
 		["QuinnWEnhanced"] = true,
+		["Jade_QuinnWEnhanced"] = true,
 		["RenektonSuperExecute"] = true,
 		["RenektonExecute"] = true,
 		["XinZhaoQThrust1"] = true,
@@ -2806,6 +3009,7 @@ Data = {
 		["ShyvanaQAttackDragon"] = true,
 		["ShyvanaQAttackDragon2"] = true,
 		["VolibearQAttack"] = true,
+		["Jade_VolibearQAttack"] = true,
 	},
 
 	MinionRange = {
@@ -2883,21 +3087,28 @@ Data = {
 		["Aatrox"] = { { Slot = _E, Key = HK_E, OnCast = true, CanCancel = true } },
 		["Ashe"] = { { Slot = _Q, Key = HK_Q  } },
 		["Blitzcrank"] = { { Slot = _E, Key = HK_E } },
+		["Jade_Blitzcrank"] = { { Slot = _E, Key = HK_E } },
 		["Camille"] = { { Slot = _Q, Key = HK_Q } },
 		["Chogath"] = { { Slot = _E, Key = HK_E } },
+		["Jade_Chogath"] = { { Slot = _E, Key = HK_E } },
 		["Darius"] = { { Slot = _W, Key = HK_W } },
 		["DrMundo"] = { { Slot = _E, Key = HK_E } },
 		["Ekko"] = { { Slot = _E, Key = HK_E, Buff = { ["ekkoeattackbuff"] = true }, CanCancel = true } },
 		["Elise"] = { { Slot = _W, Key = HK_W, Name = "EliseSpiderW" } },
+		["Jade_Elise"] = { { Slot = _W, Key = HK_W, Name = "Jade_EliseSpiderW" } },
 		["Fiora"] = { { Slot = _E, Key = HK_E } },
 		["Jade_Fiora"] = { { Slot = _E, Key = HK_E } },
 		["Fizz"] = { { Slot = _W, Key = HK_W } },
+		["Jade_Fizz"] = { { Slot = _W, Key = HK_W } },
 		["Garen"] = { { Slot = _Q, Key = HK_Q } },
+		["Jade_Garen"] = { { Slot = _Q, Key = HK_Q } },
 		["Graves"] = { { Slot = _E, Key = HK_E, OnCast = true, CanCancel = true } },
 		["Gwen"] = {{ Slot = _E, Key = HK_E, OnCast = true, CanCancel = true } },
 		["Kassadin"] = {{ Slot = _W, Key = HK_W } },
+		["Jade_Kassadin"] = { { Slot = _W, Key = HK_W } },
 		["Illaoi"] = { { Slot = _W, Key = HK_W } },
 		["Jax"] = { { Slot = _W, Key = HK_W } },
+		["Jade_Jax"] = { { Slot = _W, Key = HK_W } },
 		["Jayce"] = { { Slot = _W, Key = HK_W, Name = "JayceHyperCharge" } },
 		["KSante"] = { { Slot = _Q, Key = HK_Q } },
 		["Kayle"] = { { Slot = _E, Key = HK_E } },
@@ -2905,22 +3116,30 @@ Data = {
 		["Kindred"] = { { Slot = _Q, Key = HK_Q, OnCast = true, CanCancel = true } },
 		["Leona"] = { { Slot = _Q, Key = HK_Q } },
 		["Jade_Leona"] = { { Slot = _Q, Key = HK_Q } },
+		["Jade_Lucian"] = { { Slot = _E, Key = HK_E, OnCast = true, CanCancel = true } },
 		["Lucian"] = { { Slot = _E, Key = HK_E, OnCast = true, CanCancel = true } },
 		["Malphite"] = { { Slot = _W, Key = HK_W } },		
 		["MasterYi"] = { { Slot = _W, Key = HK_W } },
+		["Jade_MasterYi"] = { { Slot = _W, Key = HK_W } },
 		["Nasus"] = { { Slot = _Q, Key = HK_Q } },
+		["Jade_Nasus"] = { { Slot = _Q, Key = HK_Q } },
 		["Nautilus"] = { { Slot = _W, Key = HK_W } },
+		["Jade_Nautilus"] = { { Slot = _W, Key = HK_W } },
 		["Nilah"] = { { Slot = _E, Key = HK_E, OnCast = true, CanCancel = true } },
 		["Nidalee"] = { { Slot = _Q, Key = HK_Q, Name = "Takedown" } },
+		["Jade_Nidalee"] = { { Slot = _Q, Key = HK_Q, Name = "Jade_NidaleeTakedown" } },
 		["Olaf"] = { { Slot = _W, Key = HK_W } },
+		["Jade_Olaf"] = { { Slot = _W, Key = HK_W } },
 		["Quinn"] = { { Slot = _E, Key = HK_E, OnCast = true, CanCancel = true } },
 		["RekSai"] = { { Slot = _Q, Key = HK_Q, Name = "RekSaiQ" } },
+		["Rell"] = { { Slot = _W, Key = HK_W, Name = "RellW_MountUp", Buff = { ["rellwempoweredattack"] = true }, CanCancel = true } },
 		["Renekton"] = { { Slot = _W, Key = HK_W } },
 		["Rengar"] = { { Slot = _Q, Key = HK_Q } },
 		["Sejuani"] = { { Slot = _E, Key = HK_E, ActiveCheck = true, SpellName = "SejuaniE2" } },
 		["Sett"] = {{ Slot = _Q, Key = HK_Q } },
 		["Shyvana"] = {{ Slot = _Q, Key = HK_Q } },
 		["Jade_Shyvana"] = {{ Slot = _Q, Key = HK_Q } },
+		["Jade_Skarner"] = { { Slot = _Q, Key = HK_Q } },
 		["Sivir"] = { { Slot = _W, Key = HK_W } },
 		["Talon"] = { { Slot = _Q, Key = HK_Q, OnCast = true, CanCancel = true } },
 		["Trundle"] = { { Slot = _Q, Key = HK_Q } },
@@ -2933,9 +3152,12 @@ Data = {
 		["Jade_Vayne"] = { { Slot = _Q, Key = HK_Q, Buff = { ["jade_vayneq_bonus"] = true }, CanCancel = true }},
 		["Vi"] = { { Slot = _E, Key = HK_E } },
 		["Volibear"] = { { Slot = _Q, Key = HK_Q } },
+		["Jade_Volibear"] = { { Slot = _Q, Key = HK_Q } },
 		["MonkeyKing"] = { { Slot = _Q, Key = HK_Q } },
+		["Jade_Wukong"] = { { Slot = _Q, Key = HK_Q } },
 		["XinZhao"] = { { Slot = _Q, Key = HK_Q } },
 		["Jade_XinZhao"] = { { Slot = _Q, Key = HK_Q } },
+		["Jade_Yorick"] = { { Slot = _Q, Key = HK_Q, Name = "Jade_YorickQ" } },
 		["Yorick"] = { { Slot = _Q, Key = HK_Q, Name = "YorickQ" } },
 		["Yunara"] = {
 			{ Slot = _Q, Key = HK_Q },
@@ -3101,6 +3323,16 @@ Data = {
 				return false
 			end
 		end
+		local spell = myHero.activeSpell
+		if
+			spell
+			and spell.valid
+			and spell.castEndTime
+			and spell.castEndTime > GameTimer()
+			and not (spell.isAutoAttack or (spell.name and self:IsAttack(spell.name)))
+		then
+			return false
+		end
 		-- reduce spam clicks during hardCC
 		if Buff:HasBuffTypes(myHero, self.HardCCMoveTypes) then
 			return false
@@ -3206,7 +3438,7 @@ Data = {
 }
 
 Data.HardCCMoveTypes = { [5] = true, [8] = true, [9] = true, [12] = true, [23] = true, [25] = true, [29] = true, [30] = true, [31] = true, [35] = true }
-Data.HardCCAttackTypes = { [5] = true, [8] = true, [9] = true, [23] = true, [25] = true, [29] = true, [30] = true, [31] = true, [32] = true, [35] = true }
+Data.HardCCAttackTypes = { [5] = true, [8] = true, [9] = true, [10] = true, [23] = true, [25] = true, [29] = true, [30] = true, [31] = true, [32] = true, [35] = true }
 if Data.HeroName ~= "Azir" then
 	Data.HardCCAttackTypes[26] = true
 end
@@ -4163,7 +4395,6 @@ Object = {
 }
 
 Object.UndyingBuffsByChampion = {
-	["Mel"] = { "melwreflect" },
 	["Kayle"] = { "kayler" },
 	["Taric"] = { "taricr" },
 	["Kindred"] = { "kindredrnodeathbuff" },
@@ -4237,13 +4468,13 @@ Target = {
 		if msg == WM_LBUTTONDOWN and self.MenuCheckSelected:Value() and GetTickCount() > self.SelectionTick + 100 then
 			self.Selected = nil
 			local num = 10000000
-			local pos = Vector(mousePos)
 			local enemies = Object:GetEnemyHeroes()
 			for i = 1, #enemies do
 				local enemy = enemies[i]
 				if enemy.pos:ToScreen().onScreen then
-					local distance = GetDistance(pos, enemy.pos)
-					if distance < 150 and distance < num then
+					local pos = GetMousePos(enemy.pos)
+					local distance = pos and GetDistance(pos, enemy.pos)
+					if distance and distance < 150 and distance < num then
 						self.Selected = enemy
 						num = distance
 					end
@@ -4376,6 +4607,7 @@ Target = {
 				for j = 1, #self.ActiveStackBuffs do
 					if Buff:HasBuff(obj, self.ActiveStackBuffs[j]) then
 						table_insert(stackA, obj)
+						break
 					end
 				end
 			end
@@ -4488,7 +4720,8 @@ Target.SortModes = {
 	end,
 
 	[SORT_NEAR_MOUSE] = function(a, b)
-		return GetDistance(a.pos, Vector(mousePos)) < GetDistance(b.pos, Vector(mousePos))
+		local pos = GetMousePos(myHero.pos)
+		return pos and GetDistance(a.pos, pos) < GetDistance(b.pos, pos) or false
 	end,
 
 	[SORT_LOWEST_HEALTH] = function(a, b)
@@ -5318,8 +5551,12 @@ do
 			-- if unit and unit.isEnemy and unit.isTargetable then
 			-- 	return false
 			-- end
-			if myHero.pathing.hasMovePath and GetDistance(mousePos, myHero.pathing.endPos) < Menu.Main.Humanizer:Value() then
-				return false
+			if myHero.pathing.hasMovePath then
+				local endPos = myHero.pathing.endPos
+				local pos = GetMousePos(endPos)
+				if pos and GetDistance(pos, endPos) < Menu.Main.Humanizer:Value() then
+					return false
+				end
 			end
 			CastKey(MOUSEEVENTF_RIGHTDOWN)
 		end
@@ -5362,7 +5599,10 @@ Cursor = {
 
 	StepReady = function(self)
 		if FlashHelper.Flash then
-			self:Add(FlashHelper.Flash, myHero.pos:Extended(Vector(mousePos), 600))
+			local pos = GetMousePos(myHero.pos)
+			if pos then
+				self:Add(FlashHelper.Flash, myHero.pos:Extended(Vector(pos), 600))
+			end
 			FlashHelper.Flash = nil
 		elseif EvadeSupport then
 			if JustEvade and JustEvade.Evading() then
@@ -5457,7 +5697,10 @@ Cursor = {
 
 	OnDraw = function(self)
 		if MenuDrawCursor:Value() then
-			Draw.Circle(mousePos, 150, 1, Color.Cursor)
+			local pos = GetMousePos(myHero.pos)
+			if pos then
+				Draw.Circle(pos, 150, 1, Color.Cursor)
+			end
 		end
 	end,
 }
@@ -5787,12 +6030,18 @@ Orbwalker = {
 		return true
 	end,
 
-	OnTick = function(self)
+	UpdateModes = function(self)
 		if not self.Menu.Enabled:Value() then
 			return
 		end
 		self.IsNone = self:HasMode(ORBWALKER_MODE_NONE)
 		self.Modes = self:GetModes()
+	end,
+
+	OnTick = function(self)
+		if not self.Menu.Enabled:Value() then
+			return
+		end
 		local tcoComboActive = self.Modes[ORBWALKER_MODE_COMBO] and not myHero.dead
 		if tcoComboActive then
 			if not Cursor.ForceTCOUp and not Control.IsKeyDown(HK_TCO) then
@@ -6104,7 +6353,8 @@ Orbwalker = {
 				end
 				local mePos = myHero.pos
 				-- Hold only blocks default movement; forced/targeted moves keep priority
-				if IsInRange(mePos, mousePos, self.Menu.General.HoldRadius:Value()) then
+				local pos = GetMousePos(mePos)
+				if pos and IsInRange(mePos, pos, self.Menu.General.HoldRadius:Value()) then
 					-- if self.CanHoldPosition then
 					-- 	Control.Hold(self.HoldPositionButton:Key())
 					-- end
@@ -6246,14 +6496,15 @@ Callback.Add("Load", function()
 		FlashHelper:OnTick()
 		Cached:Reset()
 		Cursor:OnTick()
+		Orbwalker:UpdateModes()
 		Action:OnTick()
 		Attack:OnTick()
-		Orbwalker:OnTick()
 		ChampionInfo:OnTick()
+		Target:OnTick()
 		SummonerSpell:OnTick()
 		Item:OnTick()
-		Target:OnTick()
 		Health:OnTick()
+		Orbwalker:OnTick()
 		for i = 1, #ticks do
 			ticks[i]()
 		end
